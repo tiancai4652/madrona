@@ -983,8 +983,12 @@ static __attribute__((always_inline)) inline void dispatch(
         printLinkerLogs(stdout);
     }
 
+    printf("[gpu-init] cuModuleLoadData: loading linked cubin (%zu bytes)...\n",
+        linked_cubin.size());
+    fflush(stdout);
     CUmodule mod;
     REQ_CU(cuModuleLoadData(&mod, linked_cubin.data()));
+    printf("[gpu-init] cuModuleLoadData: done\n"); fflush(stdout);
 
     REQ_NVJITLINK(nvJitLinkDestroy(&linker));
 
@@ -1748,10 +1752,13 @@ static GPUEngineState initEngineAndUserState(
 
     auto no_args = makeKernelArgBuffer();
 
+    printf("[gpu-init] launching computeGPUImplConsts...\n"); fflush(stdout);
     launchKernel(gpu_kernels.computeGPUImplConsts, 1, 1,
                  compute_consts_args);
 
+    printf("[gpu-init] sync after computeGPUImplConsts...\n"); fflush(stdout);
     REQ_CUDA(cudaStreamSynchronize(strm));
+    printf("[gpu-init] computeGPUImplConsts done\n"); fflush(stdout);
 
     auto gpu_state_buffer = cu::allocGPU(*gpu_state_size_readback);
     cu::deallocCPU(gpu_state_size_readback);
@@ -1816,17 +1823,40 @@ static GPUEngineState initEngineAndUserState(
         launchKernel(gpu_kernels.megakernels[0], 1,
                      consts::numMegakernelThreads, no_args);
     } else if (exec_mode == ExecutorMode::TaskGraph) {
+        // Launch+sync each init kernel individually so the host log can
+        // pinpoint exactly which kernel hangs (cuLaunchKernel is async,
+        // but cudaStreamSynchronize will block until the launched kernel
+        // finishes). This is only done during one-time init, so the extra
+        // syncs have no steady-state cost.
+        printf("[gpu-init] launching initECS (1,1)...\n"); fflush(stdout);
         launchKernel(gpu_kernels.initECS, 1, 1, init_ecs_args);
+        printf("[gpu-init] sync after initECS...\n"); fflush(stdout);
+        REQ_CUDA(cudaStreamSynchronize(strm));
+        printf("[gpu-init] initECS done\n"); fflush(stdout);
 
         uint32_t num_init_blocks =
             utils::divideRoundUp(num_worlds, consts::numMegakernelThreads);
 
+        printf("[gpu-init] launching initWorlds (blocks=%u, threads=%u)...\n",
+            num_init_blocks, (uint32_t)consts::numMegakernelThreads);
+        fflush(stdout);
         launchKernel(gpu_kernels.initWorlds, num_init_blocks,
                      consts::numMegakernelThreads, init_worlds_args);
-        launchKernel(gpu_kernels.initTasks, 1, 1, init_tasks_args);
-    }
+        printf("[gpu-init] sync after initWorlds...\n"); fflush(stdout);
+        REQ_CUDA(cudaStreamSynchronize(strm));
+        printf("[gpu-init] initWorlds done\n"); fflush(stdout);
 
-    REQ_CUDA(cudaStreamSynchronize(strm));
+        printf("[gpu-init] launching initTasks (1,1)...\n"); fflush(stdout);
+        launchKernel(gpu_kernels.initTasks, 1, 1, init_tasks_args);
+        printf("[gpu-init] sync after initTasks...\n"); fflush(stdout);
+        REQ_CUDA(cudaStreamSynchronize(strm));
+        printf("[gpu-init] initTasks done\n"); fflush(stdout);
+    } else {
+        printf("[gpu-init] sync after init (non-TaskGraph path)...\n");
+        fflush(stdout);
+        REQ_CUDA(cudaStreamSynchronize(strm));
+        printf("[gpu-init] init done\n"); fflush(stdout);
+    }
 
     cu::deallocGPU(user_cfg_gpu_buffer);
     cu::deallocGPU(init_tmp_buffer);
@@ -2266,6 +2296,8 @@ MWCudaExecutor::MWCudaExecutor(
 
     GPUKernels gpu_kernels = buildKernels(compile_cfg, megakernel_cfgs,
         exec_mode, num_sms, cu_capability);
+    printf("[gpu-init] buildKernels done; entering initEngineAndUserState\n");
+    fflush(stdout);
 
     GPUEngineState eng_state = initEngineAndUserState(
         state_cfg.numWorlds, state_cfg.numWorldDataBytes,
