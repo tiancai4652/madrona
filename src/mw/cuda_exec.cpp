@@ -7,6 +7,8 @@
  */
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -847,6 +849,7 @@ static __attribute__((always_inline)) inline void dispatch(
     // unlike old driver API
     DynArray<HeapArray<char>> source_bytecodes(num_sources);
     printf("Compiling GPU engine code:\n");
+    const char *ptx_dump_dir = getenv("MADRONA_MWGPU_DUMP_PTX_DIR");
     for (int64_t i = 0; i < num_sources; i++) {
         if (verbose_compile) {
             printf("%s\n", sources[i]);
@@ -856,7 +859,32 @@ static __attribute__((always_inline)) inline void dispatch(
             fast_compile_flags, num_fast_compile_flags,
             opt_mode == CompileConfig::OptMode::LTO);
 
+        uint32_t before = cur_func_id;
         processPTXSymbols(std::string_view(ptx.data(), ptx.size()));
+        uint32_t emitted = cur_func_id - before;
+
+        // Diagnostic: report how many userEntry symbols this TU contributed
+        // and (optionally) dump the raw PTX so we can grep for missing
+        // symbols when a user system fails to register in the megakernel.
+        const char *base = strrchr(sources[i], '/');
+        base = base ? base + 1 : sources[i];
+        printf("[ptx-scan] %-40s userEntry=%u  ptx_bytes=%zu\n",
+               base, emitted, ptx.size());
+        fflush(stdout);
+
+        if (ptx_dump_dir != nullptr) {
+            std::string out_path = std::string(ptx_dump_dir) + "/" + base + ".ptx";
+            FILE *fp = fopen(out_path.c_str(), "wb");
+            if (fp != nullptr) {
+                fwrite(ptx.data(), 1, ptx.size(), fp);
+                fclose(fp);
+            } else {
+                fprintf(stderr,
+                        "[ptx-scan] WARN: cannot open %s for write\n",
+                        out_path.c_str());
+            }
+        }
+
         addToLinker(bytecode, sources[i]);
 
         source_bytecodes.emplace_back(std::move(bytecode));
