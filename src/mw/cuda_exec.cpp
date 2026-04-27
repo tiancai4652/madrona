@@ -1389,7 +1389,15 @@ static GPUKernels buildKernels(const CompileConfig &cfg,
         linker_flags.push_back("-g");
     } else {
         linker_flags.push_back("-lineinfo");
-        linker_flags.push_back("-lto");
+
+        // Keep link-time optimization reserved for explicit LTO mode.
+        // Passing -lto even in Optimize mode still routes the final nvJitLink
+        // step through NVVM's link-time compile path, which defeats the
+        // Optimize/LTO split and has been the current failure point for large
+        // taskgraph workloads.
+        if (opt_mode == CompileConfig::OptMode::LTO) {
+            linker_flags.push_back("-lto");
+        }
     }
 
     char *verbose_compile_env = getenv("MADRONA_MWGPU_VERBOSE_COMPILE");
