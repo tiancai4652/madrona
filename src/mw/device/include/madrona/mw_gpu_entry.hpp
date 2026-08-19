@@ -56,16 +56,30 @@ __global__ void initWorlds(int32_t num_worlds,
 }
 
 template <typename ContextT, typename WorldT, typename ConfigT, typename InitT>
-__launch_bounds__(madrona::consts::numMegakernelThreads, 1)
+// initTasks is always launched with one thread by cuda_exec.cpp. Keep its
+// compile-time launch contract consistent with that fixed launch shape instead
+// of unnecessarily applying the 256-thread megakernel constraint.
+__launch_bounds__(1, 1)
 __global__ void initTasks(uint32_t num_taskgraphs, void *cfg)
 {
+#if MADRONA_MWGPU_INIT_TASKS_DIAG_STAGE == 1
+    // Empty-kernel launch diagnostic: isolates CUDA launch metadata from the
+    // task-graph setup and construction call graph.
+    (void)num_taskgraphs;
+    (void)cfg;
+#elif MADRONA_MWGPU_INIT_TASKS_DIAG_STAGE == 2
     TaskGraphManager taskgraph_mgr(num_taskgraphs);
-
     WorldT::setupTasks(taskgraph_mgr, *(ConfigT *)cfg);
-
+#elif MADRONA_MWGPU_INIT_TASKS_DIAG_STAGE == 3
+    TaskGraphManager taskgraph_mgr(num_taskgraphs);
     taskgraph_mgr.constructGraphs();
-
     TmpAllocator::get().reset();
+#else
+    TaskGraphManager taskgraph_mgr(num_taskgraphs);
+    WorldT::setupTasks(taskgraph_mgr, *(ConfigT *)cfg);
+    taskgraph_mgr.constructGraphs();
+    TmpAllocator::get().reset();
+#endif
 }
 
 }

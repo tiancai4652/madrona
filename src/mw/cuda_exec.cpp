@@ -1112,7 +1112,6 @@ static BVHKernels buildBVHKernels(const CompileConfig &cfg,
             "-fma=1",
             // "-optimize-unused-variables",
             "-lto",
-            "-lineinfo",
             "-maxrregcount=96"
         };
 
@@ -1173,7 +1172,6 @@ static BVHKernels buildBVHKernels(const CompileConfig &cfg,
             "-dlto",
             "-DMADRONA_MWGPU_BVH_MODULE",
             "-arch", gpu_arch_str.c_str(),
-            "-lineinfo",
             "-maxrregcount=96"
         };
 
@@ -1384,11 +1382,18 @@ static GPUKernels buildKernels(const CompileConfig &cfg,
     string max_blocks_str = "-DMADRONA_MWGPU_MAX_BLOCKS_PER_SM=(" +
         to_string(max_megakernel_blocks_per_sm) + "_i32)";
 
+    const char *init_tasks_diag_env =
+        getenv("MADRONA_MWGPU_INIT_TASKS_DIAG_STAGE");
+    string init_tasks_diag_str =
+        "-DMADRONA_MWGPU_INIT_TASKS_DIAG_STAGE=" + string(
+            init_tasks_diag_env == nullptr ? "0" : init_tasks_diag_env);
+
     DynArray<const char *> common_compile_flags {
         MADRONA_NVRTC_OPTIONS
         "-arch", gpu_arch_str.c_str(),
         num_sms_str.c_str(),
         max_blocks_str.c_str(),
+        init_tasks_diag_str.c_str(),
 #ifdef MADRONA_TRACING
         "-DMADRONA_TRACING=1",
 #endif
@@ -1413,7 +1418,6 @@ static GPUKernels buildKernels(const CompileConfig &cfg,
     } else {
         compile_flags.push_back("-dopt=on");
         compile_flags.push_back("--extra-device-vectorization");
-        compile_flags.push_back("-lineinfo");
     }
 
     if (opt_mode == CompileConfig::OptMode::LTO) {
@@ -1441,8 +1445,7 @@ static GPUKernels buildKernels(const CompileConfig &cfg,
 
     if (opt_mode == CompileConfig::OptMode::Debug) {
         linker_flags.push_back("-g");
-    } else {
-        linker_flags.push_back("-lineinfo");
+    } else if (opt_mode == CompileConfig::OptMode::LTO) {
         linker_flags.push_back("-lto");
     }
 
@@ -1928,14 +1931,84 @@ static GPUEngineState initEngineAndUserState(
         launchKernel(gpu_kernels.megakernels[0], 1,
                      consts::numMegakernelThreads, no_args);
     } else if (exec_mode == ExecutorMode::TaskGraph) {
+        const char *trace_init_env = getenv("MADRONA_MWGPU_TRACE_INIT");
+        bool trace_init = trace_init_env != nullptr &&
+            trace_init_env[0] == '1';
+        auto finishInitStage = [&](const char *name) {
+            if (!trace_init) return;
+            printf("[madrona-init] waiting for %s\n", name);
+            fflush(stdout);
+            REQ_CUDA(cudaStreamSynchronize(strm));
+            printf("[madrona-init] completed %s\n", name);
+            fflush(stdout);
+        };
+
         launchKernel(gpu_kernels.initECS, 1, 1, init_ecs_args);
+        finishInitStage("initECS");
 
         uint32_t num_init_blocks =
             utils::divideRoundUp(num_worlds, consts::numMegakernelThreads);
 
         launchKernel(gpu_kernels.initWorlds, num_init_blocks,
                      consts::numMegakernelThreads, init_worlds_args);
+        finishInitStage("initWorlds");
+
+        if (trace_init) {
+            int max_threads = 0;
+            int num_regs = 0;
+            int local_bytes = 0;
+            int shared_bytes = 0;
+            int binary_version = 0;
+            int active_blocks = -1;
+            size_t stack_limit = 0;
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+
+            REQ_CU(cuFuncGetAttribute(&max_threads,
+                CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                gpu_kernels.initTasks));
+            REQ_CU(cuFuncGetAttribute(&num_regs,
+                CU_FUNC_ATTRIBUTE_NUM_REGS, gpu_kernels.initTasks));
+            REQ_CU(cuFuncGetAttribute(&local_bytes,
+                CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                gpu_kernels.initTasks));
+            REQ_CU(cuFuncGetAttribute(&shared_bytes,
+                CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                gpu_kernels.initTasks));
+            REQ_CU(cuFuncGetAttribute(&binary_version,
+                CU_FUNC_ATTRIBUTE_BINARY_VERSION,
+                gpu_kernels.initTasks));
+            REQ_CU(cuCtxGetLimit(&stack_limit, CU_LIMIT_STACK_SIZE));
+            REQ_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+
+            CUresult occupancy_result =
+                cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &active_blocks, gpu_kernels.initTasks, 1, 0);
+            const char *occupancy_error = nullptr;
+            cuGetErrorName(occupancy_result, &occupancy_error);
+
+            printf("[madrona-init] initTasks attrs: max_threads=%d "
+                   "regs=%d local=%d shared=%d sm=%d active_blocks=%d "
+                   "occupancy=%s stack_limit=%zu mem_free=%zu "
+                   "mem_total=%zu\n",
+                   max_threads, num_regs, local_bytes, shared_bytes,
+                   binary_version, active_blocks,
+                   occupancy_error == nullptr ? "unknown" : occupancy_error,
+                   stack_limit, free_bytes, total_bytes);
+            fflush(stdout);
+        }
+
         launchKernel(gpu_kernels.initTasks, 1, 1, init_tasks_args);
+        finishInitStage("initTasks");
+
+        const char *diag_stage =
+            getenv("MADRONA_MWGPU_INIT_TASKS_DIAG_STAGE");
+        if (diag_stage != nullptr && diag_stage[0] != '0') {
+            printf("[madrona-init] diagnostic stage %s completed; stopping "
+                   "before simulation steps\n", diag_stage);
+            fflush(stdout);
+            exit(EXIT_SUCCESS);
+        }
     }
 
     REQ_CUDA(cudaStreamSynchronize(strm));
